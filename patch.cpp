@@ -16,12 +16,17 @@
 #include <iostream>
 #include <fstream>
 #include <filesystem>
+#include <atomic>
+#include <cstdint>
+#include <cstring>
 #include <locale>
 #include <codecvt>
+#include <iterator>
 #include <string>
 #include <vector>
 #include <thread>
 #include "discord/cpp/discord.h"
+#include "direct_ip_join.h"
 
 constexpr unsigned int patchOneStart = 0x4C14E0;
 constexpr unsigned char patchOne[] = {
@@ -58,6 +63,13 @@ constexpr unsigned char patchTwo[] = {
 };
 constexpr unsigned int patchTwoIpLocation = 0x4C13B6;
 
+constexpr unsigned char gameSignatureOne[] = {
+    0x30, 0x0F, 0x84, 0xDE, 0x01, 0x00, 0x00, 0x53, 0x57, 0x56, 0x8D, 0x4C, 0x24, 0x2C, 0x56, 0x51
+};
+constexpr unsigned char gameSignatureTwo[] = {
+    0x9C, 0x24, 0x98, 0x02, 0x00, 0x00, 0x85, 0xDB, 0x0F, 0x84, 0x80, 0x00, 0x00, 0x00, 0x56, 0x57
+};
+
 char *level = (char*)0x8B83A1;
 
 IP_ADAPTER_ADDRESSES *pAddresses;
@@ -72,10 +84,12 @@ void OpenAdapterSelectDialog(HINSTANCE hInstDll);
 bool LoadPrior();
 void LoadAdapters();
 void Patch(PIP_ADAPTER_UNICAST_ADDRESS_LH addr);
-void Discord();
+DWORD WINAPI Discord(LPVOID moduleInstance);
 const char* LevelToName();
+bool IsSupportedExecutable();
+bool HasVisibleGameWindow();
 
-auto exiting = false;
+std::atomic<bool> exiting{false};
 
 extern __declspec(dllexport) INT APIENTRY DllMain(HINSTANCE hInstDll, DWORD fdwReason, LPVOID lpvReserved)
 {
@@ -83,6 +97,14 @@ extern __declspec(dllexport) INT APIENTRY DllMain(HINSTANCE hInstDll, DWORD fdwR
     {
         case DLL_PROCESS_ATTACH:
         {
+            if (!IsSupportedExecutable())
+            {
+                OutputDebugStringA("RaymanArenaPatch: unsupported executable signature; patch hooks were not installed.\n");
+                MessageBoxA(nullptr, "This Rayman Arena executable is not supported by the installed patch.",
+                    "Rayman Arena patch unavailable", MB_OK | MB_ICONERROR | MB_TOPMOST);
+                break;
+            }
+
             wchar_t path[MAX_PATH];
             const auto getModuleError = GetModuleFileNameW(nullptr, path, MAX_PATH);
             configFilePath = std::filesystem::path(path);
@@ -93,24 +115,80 @@ extern __declspec(dllexport) INT APIENTRY DllMain(HINSTANCE hInstDll, DWORD fdwR
                 OpenAdapterSelectDialog(hInstDll);
             delete(pAddresses);
 
-            auto hThread = CreateThread(0, 0, (LPTHREAD_START_ROUTINE)Discord, 0, 0, 0);
+            HANDLE hThread = CreateThread(nullptr, 0, Discord, hInstDll, 0, nullptr);
+            if (hThread)
+                CloseHandle(hThread);
 
 	        break;
         }
         case DLL_PROCESS_DETACH:
-            exiting = true;
+            exiting.store(true, std::memory_order_release);
+            ShutdownDirectIpJoin();
             break;
     }
     return TRUE;
 }
 
-void Discord()
+bool IsSupportedExecutable()
 {
+    if (reinterpret_cast<std::uintptr_t>(GetModuleHandleW(nullptr)) != 0x00400000)
+        return false;
+
+    return std::memcmp(reinterpret_cast<const void*>(patchOneStart), gameSignatureOne, sizeof(gameSignatureOne)) == 0
+        && std::memcmp(reinterpret_cast<const void*>(patchTwoStart), gameSignatureTwo, sizeof(gameSignatureTwo)) == 0;
+}
+
+struct GameWindowSearch
+{
+    DWORD processId;
+    bool found;
+};
+
+BOOL CALLBACK FindGameWindow(HWND window, LPARAM parameter)
+{
+    auto* search = reinterpret_cast<GameWindowSearch*>(parameter);
+    if (!search || !IsWindowVisible(window) || GetWindow(window, GW_OWNER))
+        return TRUE;
+
+    DWORD processId = 0;
+    GetWindowThreadProcessId(window, &processId);
+    if (processId != search->processId)
+        return TRUE;
+
+    wchar_t className[64]{};
+    GetClassNameW(window, className, static_cast<int>(std::size(className)));
+    if (lstrcmpiW(className, L"Adapter Select") == 0
+        || lstrcmpiW(className, L"RaymanArenaDirectIpJoin") == 0)
+    {
+        return TRUE;
+    }
+
+    search->found = true;
+    return FALSE;
+}
+
+bool HasVisibleGameWindow()
+{
+    GameWindowSearch search{GetCurrentProcessId(), false};
+    EnumWindows(FindGameWindow, reinterpret_cast<LPARAM>(&search));
+    return search.found;
+}
+
+DWORD WINAPI Discord(LPVOID moduleInstance)
+{
+    while (!exiting.load(std::memory_order_acquire) && !HasVisibleGameWindow())
+        Sleep(100);
+
+    if (exiting.load(std::memory_order_acquire))
+        return 0;
+
+    InitializeDirectIpJoin(static_cast<HINSTANCE>(moduleInstance));
+
     discord::ClientId CLIENT_ID(983113098980364359);
     auto result = discord::Core::Create(CLIENT_ID, EDiscordCreateFlags::DiscordCreateFlags_NoRequireDiscord, &core);
 
     if(core == nullptr) {
-        return;
+        return 0;
     }
 
     discord::Activity activity{};
@@ -123,7 +201,7 @@ void Discord()
 
     });
 
-    while (!exiting)
+    while (!exiting.load(std::memory_order_acquire))
 	{
         activity.SetDetails(LevelToName());
         core->ActivityManager().UpdateActivity(activity, [](discord::Result result) {
@@ -134,6 +212,8 @@ void Discord()
         const auto delay = 5000;
 		std::this_thread::sleep_for(std::chrono::milliseconds(delay));
 	}
+
+    return 0;
 }
 
 const char* LevelToName()
@@ -344,6 +424,7 @@ void Patch(const PIP_ADAPTER_UNICAST_ADDRESS_LH addr)
     unsigned long netmask;
 
     ConvertLengthToIpv4Mask(addr->OnLinkPrefixLength, &netmask);
+    SetDirectIpJoinAdapter(ntohl(ipAddress), addr->OnLinkPrefixLength);
 
     SafeWriteBuf(patchOneIpLocation, &ipAddress, sizeof(ipAddress));
     SafeWriteBuf(patchOneNetMaskLocation, &netmask, sizeof(netmask));
